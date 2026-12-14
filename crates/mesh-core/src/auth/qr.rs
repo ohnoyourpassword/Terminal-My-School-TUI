@@ -2,17 +2,18 @@
 //!
 //! Схема повторяет headless-вход mos.ru (как в Android-версии):
 //!
-//! 1. терминал открывает OAuth-вход веб-клиента МЭШ (`dnevnik.mos.ru`)
-//!    с `https`-редиректом на `school.mos.ru/v3/auth/sudir/callback`;
-//! 2. сервер выдаёт одноразовую ссылку (`/sps/login/methods/headless/qrCode/pull`);
-//! 3. ссылку открывают в браузере (или сканируют в приложении МЭШ) и подтверждают;
-//! 4. терминал завершает вход (`qrCode/complete`) и дальше пробует два пути:
-//!    - код **своего** клиента (`dnevnik-mes`) — сразу access- и refresh-токены;
-//!    - callback школы — кладёт в cookie `aupd_token`, тот же JWT МЭШ.
+//! 1. терминал открывает OAuth-вход и берёт одноразовую ссылку
+//!    (`/sps/login/methods/headless/qrCode/pull`);
+//! 2. ссылку открывают в браузере (или сканируют в приложении МЭШ) и подтверждают;
+//! 3. `qrCode/complete` завершает вход, после чего возможны два пути:
+//!    - код **своего** клиента (`dnevnik-mes`) — access- и refresh-токены;
+//!    - callback веб-клиента школы — cookie `aupd_token`, тот же JWT МЭШ.
 //!
-//! У клиента приложения (`dyn~dnevnik-mes~…`) страница входа отвечает
-//! `choose_one` («выберите способ входа»), поэтому QR-ссылка берётся у
-//! веб-клиента: его страница такой выбор не задаёт.
+//! QR-ссылка берётся у страницы метода входа (`methods/headless`, затем
+//! `methods/password`) с `bo` нашего клиента: тогда подтверждение авторизует
+//! приложение и mos.ru возвращает код в `dnevnik-mes://oauth2redirect`.
+//! Если так не выходит, используется веб-клиент `dnevnik.mos.ru` — его
+//! callback кладёт токен в cookie.
 //!
 //! Cookie хранятся «плоско», как в Android-версии: один набор на все хосты.
 //! Строгий cookie-банк `reqwest` различает домены, и цепочка `login.mos.ru` →
@@ -38,7 +39,7 @@ use super::oauth::{self, PendingLogin};
 const LOGIN: &str = "https://login.mos.ru";
 const SCHOOL: &str = "https://school.mos.ru";
 
-/// Веб-клиент МЭШ: только его страница входа предлагает вход по QR.
+/// Веб-клиент МЭШ: его страница входа умеет QR, а callback забирает токен.
 const WEB_CLIENT_ID: &str = "dnevnik.mos.ru";
 const WEB_REDIRECT: &str = "https://school.mos.ru/v3/auth/sudir/callback";
 const WEB_SCOPE: &str = "openid profile birthday contacts snils blitz_user_rights \
@@ -86,48 +87,87 @@ where
     let jar = Arc::new(FlatJar::default());
     let direct = make_client(http, jar.clone(), Policy::none()).await?;
 
-    // Подсказки о подсистеме и роли — как в веб-клиенте МЭШ: Москва, ученик.
-    trust_cookies(&jar);
-
-    // 1. Ссылка для входа: её выдаёт страница веб-клиента МЭШ. У клиента
-    //    приложения она отвечает `choose_one` — «выберите способ входа».
-    let page = open_entry(&direct, &web_entry()).await?;
-    debug_stage(&jar, "open_entry", &page);
-
-    let mut code = page.starts_with(APP_REDIRECT).then_some(page.clone());
+    // Прошлые подсказки о роли (`auth_flag`, `subsystem_id`,
+    // `aupd_current_role`) не ставим: Android-версия входит по QR с пустым
+    // cookie-банком, а навязанная роль ломает привязку к школе (`E1112`).
+    let mut code = None;
     let mut school = None;
-    if code.is_none() {
-        match wait_for_confirm(&direct, &page, &jar, &mut on_link).await? {
-            Complete::App(url) => code = Some(url),
-            // Сессия mos.ru уже авторизована — сначала просим код нашего
-            // клиента, и только потом идём на callback школы.
-            Complete::School(url) => school = Some(url),
-            Complete::Page => {}
+    let mut started = false;
+
+    // 1. QR-страница нашего клиента: подтверждение авторизует приложение,
+    //    и код приходит прямо в `dnevnik-mes://oauth2redirect`.
+    match qr_app(&direct, &jar, pending, &mut on_link).await? {
+        Some(Complete::App(url)) => {
+            code = Some(url);
+            started = true;
+        }
+        Some(Complete::School(url)) => {
+            school = Some(url);
+            started = true;
+        }
+        Some(Complete::Page) => started = true,
+        None => {}
+    }
+
+    // 2. Запасной путь: QR веб-клиента МЭШ — его страница выдаёт ссылку,
+    //    а callback школы кладёт `aupd_token`.
+    if !started {
+        let page = open_entry(&direct, &web_entry()).await?;
+        debug_stage(&jar, "open_entry", &page);
+        if is_app_code(&page) {
+            code = Some(page);
+        } else {
+            match wait_for_confirm(&direct, &page, &jar, &mut on_link).await? {
+                Complete::App(url) => code = Some(url),
+                Complete::School(url) => school = Some(url),
+                Complete::Page => {}
+            }
         }
     }
 
-    // 2. Код нашего клиента: так получаются обычные access- и refresh-токены.
-    if code.is_none() {
-        code = app_code(&direct, &jar, pending).await;
+    // 3. Callback школы — сразу и с тем cookie-банком, что собрался сам:
+    //    именно так идёт Android-версия. Код одноразовый, поэтому школа
+    //    пробуется до любых других запросов.
+    if let Some(callback) = &school {
+        if let Err(err) = walk(&direct, &jar, callback).await {
+            if debug_enabled() {
+                eprintln!("[debug] school: {err}");
+            }
+        }
     }
-    if let Some(url) = code {
-        match oauth::finish(http, pending, &url).await {
-            Ok(session) => return Ok(session),
-            Err(err) => {
-                if debug_enabled() {
-                    eprintln!("[debug] finish: {err}");
+
+    // 4. Код нашего клиента: так получаются обычные access- и refresh-токены.
+    if session_token(&jar).is_none() {
+        if code.is_none() {
+            code = app_code(&direct, &jar, pending).await;
+        }
+        if let Some(url) = code {
+            match oauth::finish(http, pending, &url).await {
+                Ok(session) => return Ok(session),
+                Err(err) => {
+                    if debug_enabled() {
+                        eprintln!("[debug] finish: {err}");
+                    }
                 }
             }
         }
     }
 
-    // 3. Callback школы: кладёт `aupd_token` — тот же JWT МЭШ.
-    if let Some(callback) = school {
-        // Пробы выше могли убрать подсказки о роли — школе они нужны.
-        trust_cookies(&jar);
-        if let Err(err) = walk(&direct, &jar, &callback).await {
-            if debug_enabled() {
-                eprintln!("[debug] school: {err}");
+    // 5. Школа не приняла сессию без подсказки о роли — пробуем роли,
+    //    которые встречаются в МЭШ. Код мог сгореть, поэтому это лишь
+    //    попытка: важнее увидеть в отладке причину из `errorInfo`.
+    if session_token(&jar).is_none() {
+        if let Some(callback) = &school {
+            for role in role_hints() {
+                jar.set("aupd_current_role", &role);
+                if let Err(err) = walk(&direct, &jar, callback).await {
+                    if debug_enabled() {
+                        eprintln!("[debug] school {role}: {err}");
+                    }
+                }
+                if session_token(&jar).is_some() {
+                    break;
+                }
             }
         }
     }
@@ -179,6 +219,22 @@ fn app_entry(pending: &PendingLogin, extra: Option<&str>) -> String {
         parts.push(extra);
     }
     format!("{base}?{}", parts.join("&"))
+}
+
+/// QR-страница нашего клиента: страница метода входа с `bo` — исходной
+/// OAuth-ссылкой. `methods/password` для клиента приложения QR не даёт
+/// (`pull` отвечает `choose_one`), поэтому сначала пробуем `headless`.
+fn methods_entry(pending: &PendingLogin, path: &str) -> String {
+    let full = app_entry(pending, None);
+    let original = full.strip_prefix(LOGIN).unwrap_or(&full);
+    Url::parse_with_params(&format!("{LOGIN}{path}"), &[("bo", original)])
+        .map(|url| url.to_string())
+        .unwrap_or_default()
+}
+
+/// Настоящий код приложения, а не ошибка вроде `error=login_required`.
+fn is_app_code(url: &str) -> bool {
+    url.starts_with(APP_REDIRECT) && url.contains("code=")
 }
 
 /// Плоский cookie-банк: один набор cookie на все хосты.
@@ -308,7 +364,7 @@ async fn open_entry(client: &Client, start: &str) -> Result<String> {
 
         let Some(location) = location else {
             if debug_enabled() {
-                let preview: String = body.chars().take(1500).collect();
+                let preview: String = body.chars().take(1200).collect();
                 eprintln!(
                     "[debug] entry body: {}",
                     preview.replace('\n', " ").replace('\r', " ")
@@ -325,6 +381,43 @@ async fn open_entry(client: &Client, start: &str) -> Result<String> {
     }
 
     Ok(current.to_string())
+}
+
+/// QR-вход нашего клиента через страницу метода входа (`methods/headless`,
+/// затем `methods/password`).
+///
+/// `Ok(None)` — страница недоступна, нужен запасной путь (веб-клиент).
+async fn qr_app<F>(
+    direct: &Client,
+    jar: &FlatJar,
+    pending: &PendingLogin,
+    on_link: &mut F,
+) -> Result<Option<Complete>>
+where
+    F: FnMut(&str),
+{
+    let methods = format!("{LOGIN}/sps/login/methods/");
+    for path in ["/sps/login/methods/headless", "/sps/login/methods/password"] {
+        let entry = methods_entry(pending, path);
+        if debug_enabled() {
+            eprintln!("[debug] entry {path}: {entry}");
+        }
+        let page = open_entry(direct, &entry).await?;
+        debug_stage(jar, &format!("methods {path}"), &page);
+        // Ошибка OAuth (`error=…`) или чужой хост — эту страницу пропускаем.
+        if !page.starts_with(&methods) {
+            continue;
+        }
+        match wait_for_confirm(direct, &page, jar, on_link).await {
+            Ok(complete) => return Ok(Some(complete)),
+            Err(err) => {
+                if debug_enabled() {
+                    eprintln!("[debug] qr_app {path}: {err}");
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Идёт по редиректам от адреса школы: callback кладёт `aupd_token`.
@@ -420,13 +513,13 @@ async fn try_app_entry(
     jar: &FlatJar,
     pending: &PendingLogin,
     stage: &str,
-    prompt: Option<&str>,
+    extra: Option<&str>,
 ) -> Option<String> {
-    let entry = app_entry(pending, prompt);
+    let entry = app_entry(pending, extra);
     match open_entry(direct, &entry).await {
         Ok(url) => {
             debug_stage(jar, stage, &url);
-            url.starts_with(APP_REDIRECT).then_some(url)
+            is_app_code(&url).then_some(url)
         }
         Err(err) => {
             if debug_enabled() {
@@ -637,11 +730,6 @@ async fn complete(client: &Client, page: &str, jar: &FlatJar) -> Result<Complete
             if next.starts_with(SCHOOL) {
                 return Ok(Complete::School(next));
             }
-            let site = if next.starts_with(SCHOOL) {
-                "cross-site"
-            } else {
-                "same-site"
-            };
             response = client
                 .get(&next)
                 .header(reqwest::header::ACCEPT, HTML_ACCEPT)
@@ -650,7 +738,7 @@ async fn complete(client: &Client, page: &str, jar: &FlatJar) -> Result<Complete
                 .header(reqwest::header::ORIGIN, LOGIN)
                 .header("Sec-Fetch-Dest", "document")
                 .header("Sec-Fetch-Mode", "navigate")
-                .header("Sec-Fetch-Site", site)
+                .header("Sec-Fetch-Site", "same-site")
                 .header("Upgrade-Insecure-Requests", "1")
                 .send()
                 .await?;
@@ -750,19 +838,50 @@ fn debug_hop(jar: &FlatJar, url: &str, status: reqwest::StatusCode, response: &R
     eprintln!("[debug] hop {}: {url}", status.as_u16());
     eprintln!("[debug]   set-cookie: {}", set.join(", "));
     eprintln!("[debug]   jar: {}", jar.names().join(", "));
+    // `errorInfo` школа кладёт при отказе: там причина вида `E1112`.
+    if let Some(info) = jar.get("errorInfo") {
+        eprintln!("[debug]   errorInfo: {}", percent_decode(&info));
+    }
 }
 
-/// Cookie, которые веб-клиент МЭШ держит рядом с сессией: Москва, ученик.
-fn trust_cookies(jar: &FlatJar) {
-    for (name, value) in [
-        ("auth_flag", "main"),
-        ("subsystem_id", "2"),
-        ("aupd_current_role", "2:2"),
-    ] {
-        if jar.get(name).is_none() {
-            jar.set(name, value);
+/// Процентное декодирование — чтобы прочитать `errorInfo` из cookie.
+fn percent_decode(value: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
         }
     }
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(high * 16 + low);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Роли, которые пробуем для callback школы, если сессия без подсказки
+/// не дала токен. `2:2` — ученик, `2:1` и `1:1` — родитель в разных
+/// подсистемах МЭШ. Своё значение можно задать через `MESH_ROLE`.
+fn role_hints() -> Vec<String> {
+    if let Ok(value) = std::env::var("MESH_ROLE") {
+        let value = value.trim().to_string();
+        if !value.is_empty() {
+            return vec![value];
+        }
+    }
+    ["2:2", "2:1", "1:1"].iter().map(|r| r.to_string()).collect()
 }
 
 /// Токен МЭШ из cookie-банка: `school.mos.ru` кладёт его после подтверждения.

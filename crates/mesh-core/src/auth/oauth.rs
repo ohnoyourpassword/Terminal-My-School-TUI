@@ -52,6 +52,33 @@ pub struct PendingLogin {
     pub verifier: String,
     pub client_id: String,
     pub client_secret: String,
+    /// Куда mos.ru вернёт код; участвует и в обмене кода на токен.
+    pub redirect_uri: String,
+}
+
+impl PendingLogin {
+    /// Тот же клиент, но с другим `redirect_uri` — для входа через
+    /// локальный сервер (`http://127.0.0.1:<порт>/cb`).
+    pub fn with_redirect(&self, redirect_uri: &str) -> PendingLogin {
+        let pkce = Pkce::generate();
+        let state = random_hex(16);
+        let encoded: String =
+            url::form_urlencoded::byte_serialize(redirect_uri.as_bytes()).collect();
+        let url = format!(
+            "{AUTH_ENDPOINT}?scope={SCOPES}&access_type=offline&response_type=code\
+             &state={state}&client_id={}&redirect_uri={encoded}\
+             &code_challenge={}&code_challenge_method=S256",
+            self.client_id, pkce.challenge
+        );
+        PendingLogin {
+            url,
+            state,
+            verifier: pkce.verifier,
+            client_id: self.client_id.clone(),
+            client_secret: self.client_secret.clone(),
+            redirect_uri: redirect_uri.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +145,7 @@ pub async fn begin(http: &Http) -> Result<PendingLogin> {
         verifier: pkce.verifier,
         client_id: registered.client_id,
         client_secret: registered.client_secret,
+        redirect_uri: REDIRECT_URI.to_string(),
     })
 }
 
@@ -142,6 +170,7 @@ pub fn silent_login(client_id: &str, client_secret: &str) -> PendingLogin {
         verifier: pkce.verifier,
         client_id: client_id.to_string(),
         client_secret: client_secret.to_string(),
+        redirect_uri: REDIRECT_URI.to_string(),
     }
 }
 
@@ -163,7 +192,7 @@ pub async fn finish(http: &Http, pending: &PendingLogin, input: &str) -> Result<
     let mut form: HashMap<&str, &str> = HashMap::new();
     form.insert("grant_type", "authorization_code");
     form.insert("code", code.as_str());
-    form.insert("redirect_uri", REDIRECT_URI);
+    form.insert("redirect_uri", pending.redirect_uri.as_str());
     form.insert("code_verifier", pending.verifier.as_str());
 
     let url = parse_endpoint(TOKEN_ENDPOINT)?;

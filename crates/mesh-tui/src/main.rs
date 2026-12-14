@@ -24,6 +24,9 @@ enum Command {
         /// Вход по одноразовой ссылке: код заберёт терминал, редирект не нужен
         #[arg(long)]
         qr: bool,
+        /// Вход через страницу на телефоне: терминал поднимает локальный сервер
+        #[arg(long)]
+        web: bool,
     },
     /// Удалить сохранённую сессию
     Logout,
@@ -38,7 +41,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command.unwrap_or(Command::Tui) {
-        Command::Login { qr } => login(qr).await,
+        Command::Login { qr, web } => login(qr, web).await,
         Command::Logout => logout(),
         Command::Status => status(),
         Command::Doctor => doctor().await,
@@ -46,7 +49,7 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn login(qr: bool) -> Result<()> {
+async fn login(qr: bool, web: bool) -> Result<()> {
     let store = Store::open()?;
     let http = Http::new()?;
 
@@ -60,7 +63,18 @@ async fn login(qr: bool) -> Result<()> {
         }
     };
 
-    let session = if qr {
+    let session = if web {
+        println!("Поднимаю страницу входа на телефоне…\n");
+        let mut say = |text: &str| println!("{text}");
+        match auth::serve::login(&http, &pending, &mut say).await {
+            Ok(session) => session,
+            Err(err) => {
+                let err = anyhow::Error::new(err).context("не удалось войти через страницу");
+                explain(&err);
+                return Err(err);
+            }
+        }
+    } else if qr {
         println!("Готовлю вход по одноразовой ссылке…\n");
         match auth::qr::login(&http, &pending, |link| {
             println!("Ссылка для входа:\n\n{link}\n");
