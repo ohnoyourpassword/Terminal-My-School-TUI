@@ -1,0 +1,22 @@
+[package]
+name = "mesh-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Терминальный интерфейс дневника МЭШ"
+
+[[bin]]
+name = "mesh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+mesh-core = { path = "../mesh-core" }
+ratatui.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+url.workspace = true
